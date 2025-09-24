@@ -5,6 +5,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from itertools import islice
+
 import regex as re
 
 from first_try_support import LOGGER, save_results, setup_logging, write_profile_stats
@@ -136,7 +138,11 @@ def train_bpe(
         else:
             LOGGER.debug("seq[%d]: <boundary>", i)
 
-
+    pair_counts: Counter[Tuple[bytes, bytes]] = Counter()
+    for seq in sequences:
+        seq_len = len(seq)
+        if seq_len >= 2:
+            pair_counts.update(zip(seq, islice(seq, 1, None)))
 
     # 2) 准备 BPE 训练
     merges: List[Tuple[bytes, bytes]] = []
@@ -164,40 +170,74 @@ def train_bpe(
 
     # 3) 迭代：计数 → 选择最高频 pair → 合并（仅段内）
     for step in range(max_new_tokens):
-        pair_counter: Counter[Tuple[bytes, bytes]] = Counter()
-
-        # 3.1 全语料计数（不跨越边界，不跨越空序列）
-        for seq in sequences:
-            if len(seq) >= 2:
-                pair_counter.update(zip(seq, seq[1:]))
-
-        if not pair_counter:
+        if not pair_counts:
             LOGGER.info("Stopping early at step %d due to lack of merge candidates", step)
             break  # 没有可合并的 pair
 
-        (best_l, best_r), best_freq = pair_counter.most_common(1)[0]
+        (best_l, best_r), best_freq = pair_counts.most_common(1)[0]
         merges.append((best_l, best_r))
         new_tok = best_l + best_r
 
         # 3.2 在所有序列里应用一次贪心合并
         for i, seq in enumerate(sequences):
-            if len(seq) < 2:
+            seq_len = len(seq)
+            if seq_len < 2:
                 continue
-            out: List[bytes] = []
             j = 0
-            while j < len(seq):
-                if j + 1 < len(seq) and seq[j] == best_l and seq[j + 1] == best_r:
+            last_index = seq_len - 1
+            out: Optional[List[bytes]] = None
+            mutated = False
+            while j < seq_len:
+                if j < last_index and seq[j] == best_l and seq[j + 1] == best_r:
+                    if not mutated:
+                        out = seq[:j]
+                        mutated = True
+                    prev_tok = out[-1] if out else None
+                    next_tok = seq[j + 2] if j + 2 < seq_len else None
+
+                    # remove disappearing pairs
+                    count = pair_counts.get((best_l, best_r))
+                    if count is not None:
+                        if count <= 1:
+                            pair_counts.pop((best_l, best_r), None)
+                        else:
+                            pair_counts[(best_l, best_r)] = count - 1
+                    if prev_tok is not None:
+                        pair = (prev_tok, best_l)
+                        prev_count = pair_counts.get(pair)
+                        if prev_count is not None:
+                            if prev_count <= 1:
+                                pair_counts.pop(pair, None)
+                            else:
+                                pair_counts[pair] = prev_count - 1
+                    if next_tok is not None:
+                        pair = (best_r, next_tok)
+                        next_count = pair_counts.get(pair)
+                        if next_count is not None:
+                            if next_count <= 1:
+                                pair_counts.pop(pair, None)
+                            else:
+                                pair_counts[pair] = next_count - 1
+
                     out.append(new_tok)
+
+                    if prev_tok is not None:
+                        pair_counts[(prev_tok, new_tok)] += 1
+                    if next_tok is not None:
+                        pair_counts[(new_tok, next_tok)] += 1
+
                     j += 2
                 else:
-                    out.append(seq[j])
+                    if mutated and out is not None:
+                        out.append(seq[j])
                     j += 1
-            sequences[i] = out
+            if mutated and out is not None:
+                sequences[i] = out
 
         if LOGGER.isEnabledFor(logging.DEBUG):
             top_pairs = [
                 {"pair": list(left + right), "freq": freq}
-                for (left, right), freq in pair_counter.most_common(3)
+                for (left, right), freq in pair_counts.most_common(3)
             ]
             LOGGER.debug("Top merge candidates: %s", top_pairs)
 
