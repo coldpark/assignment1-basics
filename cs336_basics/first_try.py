@@ -1,12 +1,13 @@
 ﻿import argparse
 import cProfile
 import logging
+import heapq
 import os
 from collections import Counter
 from dataclasses import dataclass
 from itertools import islice
 from multiprocessing import Pipe, Process
-from multiprocessing.connection import Connection
+from multiprocessing.connection import Connection, wait
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -145,6 +146,29 @@ def _segments_to_sequences(segments: Iterable[bytes]) -> List[List[bytes]]:
     return sequences
 
 
+def _peek_top_pairs(
+    heap: List[Tuple[int, Tuple[bytes, bytes]]],
+    counts: Counter[Tuple[bytes, bytes]],
+    limit: int,
+) -> List[Tuple[Tuple[bytes, bytes], int]]:
+    temp: List[Tuple[int, Tuple[bytes, bytes]]] = []
+    results: List[Tuple[Tuple[bytes, bytes], int]] = []
+    while heap and len(results) < limit:
+        neg_freq, pair = heapq.heappop(heap)
+        freq = -neg_freq
+        current = counts.get(pair)
+        if current is None:
+            continue
+        if current != freq:
+            heapq.heappush(heap, (-current, pair))
+            continue
+        results.append((pair, current))
+        temp.append((neg_freq, pair))
+    for item in temp:
+        heapq.heappush(heap, item)
+    return results
+
+
 def _compute_chunk_specs(
     input_path: str,
     desired_chunks: int,
@@ -220,9 +244,10 @@ def _apply_merge_to_sequences(
     sequences: Sequence[List[bytes]],
     best_l: bytes,
     best_r: bytes,
-) -> int:
+) -> Tuple[int, Dict[Tuple[bytes, bytes], int]]:
     new_tok = best_l + best_r
     merges_applied = 0
+    delta_counts: Counter[Tuple[bytes, bytes]] = Counter()
 
     for i, seq in enumerate(sequences):
         seq_len = len(seq)
@@ -237,6 +262,17 @@ def _apply_merge_to_sequences(
                 if not mutated:
                     out = seq[:j]
                     mutated = True
+                prev_tok = out[-1] if out else None
+                next_tok = seq[j + 2] if j + 2 < seq_len else None
+
+                delta_counts[(best_l, best_r)] -= 1
+                if prev_tok is not None:
+                    delta_counts[(prev_tok, best_l)] -= 1
+                    delta_counts[(prev_tok, new_tok)] += 1
+                if next_tok is not None:
+                    delta_counts[(best_r, next_tok)] -= 1
+                    delta_counts[(new_tok, next_tok)] += 1
+
                 out.append(new_tok)
                 merges_applied += 1
                 j += 2
@@ -247,7 +283,12 @@ def _apply_merge_to_sequences(
         if mutated and out is not None:
             sequences[i] = out
 
-    return merges_applied
+    if delta_counts:
+        zero_keys = [pair for pair, delta in delta_counts.items() if delta == 0]
+        for pair in zero_keys:
+            del delta_counts[pair]
+
+    return merges_applied, dict(delta_counts)
 
 
 def _build_vocab_from_merges(
@@ -322,8 +363,8 @@ class _ChunkWorker(Process):
                 self._conn.send(("pairs", counts))
             elif command == "apply_merge":
                 best_l, best_r = message[1]
-                merges = _apply_merge_to_sequences(sequences, best_l, best_r)
-                self._conn.send(("merged", merges))
+                merges, delta = _apply_merge_to_sequences(sequences, best_l, best_r)
+                self._conn.send(("merged", (merges, delta)))
             elif command == "shutdown":
                 self._conn.close()
                 break
@@ -604,6 +645,8 @@ def _train_bpe_parallel(
                 pair_counts.update(payload)
             else:
                 raise RuntimeError(f"Worker failed to provide pair counts: {kind}")
+        pair_heap: List[Tuple[int, Tuple[bytes, bytes]]] = [(-count, pair) for pair, count in pair_counts.items()]
+        heapq.heapify(pair_heap)
 
         merges: List[Tuple[bytes, bytes]] = []
         profile_cutoff = None
@@ -611,50 +654,71 @@ def _train_bpe_parallel(
             profile_cutoff = profile_limit
             LOGGER.info("Profiling limited to first %d merge iterations", profile_limit)
 
+
         for step in range(max_new_tokens):
             if not pair_counts:
                 LOGGER.info("Stopping early at step %d due to lack of merge candidates", step)
                 break
 
-            (best_l, best_r), best_freq = pair_counts.most_common(1)[0]
+            while pair_heap:
+                neg_freq, pair = heapq.heappop(pair_heap)
+                current = pair_counts.get(pair)
+                if current is None:
+                    continue
+                if current != -neg_freq:
+                    heapq.heappush(pair_heap, (-current, pair))
+                    continue
+                best_l, best_r = pair
+                best_freq = current
+                break
+            else:
+                LOGGER.info("Stopping early at step %d because heap was exhausted", step)
+                break
+
             merges.append((best_l, best_r))
 
             for conn, _ in workers:
                 conn.send(("apply_merge", (best_l, best_r)))
 
             total_merges = 0
-            for conn, _ in workers:
-                kind, payload = conn.recv()
-                if kind == "merged":
-                    total_merges += payload
-                elif kind == "error":
-                    raise RuntimeError(f"Worker error during merge: {payload}")
-                else:
-                    raise RuntimeError(f"Unexpected worker response: {kind}")
+            pending_merge = {conn for conn, _ in workers}
+            delta_accumulator: Counter[Tuple[bytes, bytes]] = Counter()
+
+            while pending_merge:
+                ready = wait(list(pending_merge))
+                for conn in ready:
+                    kind, payload = conn.recv()
+                    pending_merge.remove(conn)
+                    if kind == "merged":
+                        merges_applied, delta = payload
+                        total_merges += merges_applied
+                        if delta:
+                            delta_accumulator.update(delta)
+                    elif kind == "error":
+                        raise RuntimeError(f"Worker error during merge: {payload}")
+                    else:
+                        raise RuntimeError(f"Unexpected worker response: {kind}")
 
             if total_merges == 0:
                 LOGGER.info("Stopping early at step %d because merge pair was absent", step)
                 break
 
-            for conn, _ in workers:
-                conn.send(("count_pairs", None))
-
-            pair_counts = Counter()
-            for conn, _ in workers:
-                kind, payload = conn.recv()
-                if kind == "pairs":
-                    pair_counts.update(payload)
-                elif kind == "error":
-                    raise RuntimeError(f"Worker error during recount: {payload}")
+            for pair, change in delta_accumulator.items():
+                if change == 0:
+                    continue
+                new_count = pair_counts.get(pair, 0) + change
+                if new_count > 0:
+                    pair_counts[pair] = new_count
+                    heapq.heappush(pair_heap, (-new_count, pair))
                 else:
-                    raise RuntimeError(f"Unexpected worker response: {kind}")
+                    pair_counts.pop(pair, None)
+
 
             if LOGGER.isEnabledFor(logging.DEBUG):
-                top_pairs = [
-                    {"pair": list(left + right), "freq": freq}
-                    for (left, right), freq in pair_counts.most_common(3)
-                ]
-                LOGGER.debug("Top merge candidates: %s", top_pairs)
+                debug_pairs = [{"pair": list(best_l + best_r), "freq": best_freq}]
+                for (left, right), freq in _peek_top_pairs(pair_heap, pair_counts, limit=2):
+                    debug_pairs.append({"pair": list(left + right), "freq": freq})
+                LOGGER.debug("Top merge candidates: %s", debug_pairs)
 
             if step < 5 or step % 500 == 0 or step + 1 == max_new_tokens:
                 LOGGER.info(
@@ -738,7 +802,7 @@ def main() -> None:
     parser.add_argument("--profile", choices=["none", "cprofile"], default="cprofile", help="Enable runtime profiling (default: cprofile).")
     parser.add_argument("--profile-output", type=str, help="File to store profiling summary (defaults to first_try_cprofile.log).")
     parser.add_argument("--profile-entries", type=int, default=30, help="Number of entries to include in the profiling report.")
-    parser.add_argument("--profile-first-steps", type=int, default=50, help="Number of merge iterations to profile (use 0 for full run).")
+    parser.add_argument("--profile-first-steps", type=int, default=2000, help="Number of merge iterations to profile (use 0 for full run).")
     parser.add_argument("--workers", type=int, help="Number of worker processes to use (default: os.cpu_count()).")
     args = parser.parse_args()
 
@@ -761,7 +825,7 @@ def main() -> None:
         profile_limit_override: Optional[int] = None,
     ) -> Tuple[Dict[int, bytes], List[Tuple[bytes, bytes]]]:
         return train_bpe(
-            input_path="D:/Projects/assignment1-basics/data/TinyStoriesV2-GPT4-valid.txt",
+            input_path="D:\\code\\assignment1-basics\\data\\TinyStoriesV2-GPT4-valid.txt",
             vocab_size=10000,
             special_tokens=["<|endoftext|>"],
             profile=profile_obj,
