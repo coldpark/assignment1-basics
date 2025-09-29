@@ -1,11 +1,14 @@
 ﻿import argparse
 import cProfile
 import logging
+import os
 from collections import Counter
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple
-
+from dataclasses import dataclass
 from itertools import islice
+from multiprocessing import Pipe, Process
+from multiprocessing.connection import Connection
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import regex as re
 
@@ -13,6 +16,86 @@ from first_try_support import LOGGER, save_results, setup_logging, write_profile
 
 # 你的过滤规则（默认：保留英文缩写、各语言单词、数字、标点与特殊字符、空白）
 DEFAULT_PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+
+
+@dataclass(frozen=True)
+class ChunkSpec:
+    start: int
+    end: int
+
+
+def find_chunk_boundaries(
+    file_obj,
+    desired_num_chunks: int,
+    split_special_token: bytes,
+) -> List[int]:
+    """Replicated helper from pretokenization_example without usage code side effects."""
+
+    assert isinstance(split_special_token, bytes), "Must represent special token as a bytestring"
+
+    file_obj.seek(0, os.SEEK_END)
+    file_size = file_obj.tell()
+    file_obj.seek(0)
+
+    if file_size == 0 or desired_num_chunks <= 1:
+        return [0, file_size]
+
+    chunk_size = file_size // desired_num_chunks
+    chunk_boundaries = [i * chunk_size for i in range(desired_num_chunks + 1)]
+    chunk_boundaries[-1] = file_size
+
+    mini_chunk_size = 4096
+
+    for bi in range(1, len(chunk_boundaries) - 1):
+        initial_position = chunk_boundaries[bi]
+        file_obj.seek(initial_position)
+        while True:
+            mini_chunk = file_obj.read(mini_chunk_size)
+            if mini_chunk == b"":
+                chunk_boundaries[bi] = file_size
+                break
+
+            found_at = mini_chunk.find(split_special_token)
+            if found_at != -1:
+                chunk_boundaries[bi] = initial_position + found_at
+                break
+            initial_position += mini_chunk_size
+
+    return sorted(set(chunk_boundaries))
+
+
+def _filtered_segments_from_bytes(
+    data: bytes,
+    special_tokens: Sequence[str],
+    pat: str,
+    decode_errors: str,
+) -> List[bytes]:
+    specials_b = [s.encode("utf-8") for s in special_tokens]
+    specials_b_sorted = sorted(specials_b, key=len, reverse=True)
+
+    if specials_b_sorted:
+        split_pat_b = b"(" + b"|".join(re.escape(t) for t in specials_b_sorted) + b")"
+        parts = re.split(split_pat_b, data)
+    else:
+        parts = [data]
+
+    segments: List[bytes] = []
+    for part in parts:
+        if not part:
+            continue
+        if specials_b_sorted and part in specials_b_sorted:
+            segments.append(b"")
+            continue
+
+        text = part.decode("utf-8", errors=decode_errors)
+        kept = "".join(m.group(0) for m in re.finditer(pat, text))
+        kept_b = kept.encode("utf-8")
+        if kept_b:
+            segments.append(kept_b)
+        else:
+            segments.append(b"")
+
+    return segments
 
 
 def _filtered_byte_segments_from_file(
@@ -28,45 +111,10 @@ def _filtered_byte_segments_from_file(
     """
     with open(input_path, "rb") as f:
         data = f.read()
-    # n = 1011   # 想要前 100 行
-    # LOGGER.info("Reading up to %d lines from %s", n, input_path)
-    # with open(input_path, "rb") as f:
-    #     lines = []
-    #     for i, line in enumerate(f):
-    #         if i >= n:
-    #             break
-    #         lines.append(line)
-    #     data = b"".join(lines)  # 拼接成一个 bytes 对象
 
     LOGGER.debug("Loaded %d raw bytes from input", len(data))
 
-
-    specials_b = [s.encode("utf-8") for s in special_tokens]
-    # 避免前缀冲突：按长度降序匹配；使用 bytes 模式 re.split，并保留分隔符
-    specials_b_sorted = sorted(specials_b, key=len, reverse=True)
-    if specials_b_sorted:
-        split_pat_b = b"(" + b"|".join(re.escape(t) for t in specials_b_sorted) + b")"
-        parts = re.split(split_pat_b, data)
-    else:
-        parts = [data]
-
-    segments: List[bytes] = []
-    for part in parts:
-        if not part:
-            continue
-        if specials_b_sorted and part in specials_b_sorted:
-            # 特殊 token 仅作为边界：不进入训练语料
-            segments.append(b"")  # 用空片段表达“硬边界”，上层不跨片统计
-            continue
-
-        # 非特殊片段：解码到 str，应用 PAT 过滤，再编码回 bytes
-        text = part.decode("utf-8", errors=decode_errors)
-        kept = "".join(m.group(0) for m in re.finditer(pat, text))
-        kept_b = kept.encode("utf-8")
-        if kept_b:
-            segments.append(kept_b)
-        else:
-            segments.append(b"")  # 仍然保留边界语义
+    segments = _filtered_segments_from_bytes(data, special_tokens, pat, decode_errors)
 
     boundary_count = sum(1 for seg in segments if not seg)
     LOGGER.info(
@@ -86,7 +134,256 @@ def _filtered_byte_segments_from_file(
 def pretty(seq):
     return [tok.decode("utf-8", errors="replace") if isinstance(tok, bytes) else str(tok) for tok in seq]
 
-def train_bpe(
+
+def _segments_to_sequences(segments: Iterable[bytes]) -> List[List[bytes]]:
+    sequences: List[List[bytes]] = []
+    for seg in segments:
+        if not seg:
+            sequences.append([])
+            continue
+        sequences.append([bytes([b]) for b in seg])
+    return sequences
+
+
+def _compute_chunk_specs(
+    input_path: str,
+    desired_chunks: int,
+    special_tokens: Sequence[str],
+) -> List[ChunkSpec]:
+    file_size = os.path.getsize(input_path)
+    if desired_chunks <= 1 or file_size == 0:
+        return [ChunkSpec(0, file_size)]
+
+    boundaries: List[int]
+    if special_tokens:
+        split_token = special_tokens[0].encode("utf-8")
+        with open(input_path, "rb") as f:
+            boundaries = find_chunk_boundaries(f, desired_chunks, split_token)
+    else:
+        step = max(1, file_size // desired_chunks)
+        boundaries = [i * step for i in range(desired_chunks + 1)]
+        boundaries[-1] = file_size
+
+    boundaries = sorted(set(boundaries))
+    if not boundaries or boundaries[0] != 0:
+        boundaries.insert(0, 0)
+    if boundaries[-1] != file_size:
+        boundaries.append(file_size)
+
+    specs: List[ChunkSpec] = []
+    for start, end in zip(boundaries[:-1], boundaries[1:]):
+        if start < end:
+            specs.append(ChunkSpec(start, end))
+
+    if not specs:
+        specs.append(ChunkSpec(0, file_size))
+
+    return specs
+
+
+def _load_sequences_for_chunk(
+    input_path: str,
+    chunk: ChunkSpec,
+    special_tokens: Sequence[str],
+    pat: str,
+    decode_errors: str,
+) -> List[List[bytes]]:
+    length = chunk.end - chunk.start
+    if length <= 0:
+        return []
+
+    with open(input_path, "rb") as f:
+        f.seek(chunk.start)
+        data = f.read(length)
+
+    segments = _filtered_segments_from_bytes(data, special_tokens, pat, decode_errors)
+    sequences = _segments_to_sequences(segments)
+
+    if sequences and sequences[-1] != []:
+        sequences.append([])
+
+    if chunk.start != 0 and (not sequences or sequences[0] != []):
+        sequences.insert(0, [])
+
+    return sequences
+
+
+def _count_pairs_in_sequences(sequences: Sequence[Sequence[bytes]]) -> Counter[Tuple[bytes, bytes]]:
+    pair_counts: Counter[Tuple[bytes, bytes]] = Counter()
+    for seq in sequences:
+        if len(seq) >= 2:
+            pair_counts.update(zip(seq, islice(seq, 1, None)))
+    return pair_counts
+
+
+def _apply_merge_to_sequences(
+    sequences: Sequence[List[bytes]],
+    best_l: bytes,
+    best_r: bytes,
+) -> int:
+    new_tok = best_l + best_r
+    merges_applied = 0
+
+    for i, seq in enumerate(sequences):
+        seq_len = len(seq)
+        if seq_len < 2:
+            continue
+        j = 0
+        last_index = seq_len - 1
+        out: Optional[List[bytes]] = None
+        mutated = False
+        while j < seq_len:
+            if j < last_index and seq[j] == best_l and seq[j + 1] == best_r:
+                if not mutated:
+                    out = seq[:j]
+                    mutated = True
+                out.append(new_tok)
+                merges_applied += 1
+                j += 2
+            else:
+                if mutated and out is not None:
+                    out.append(seq[j])
+                j += 1
+        if mutated and out is not None:
+            sequences[i] = out
+
+    return merges_applied
+
+
+def _build_vocab_from_merges(
+    merges: Sequence[Tuple[bytes, bytes]],
+    special_tokens: Sequence[str],
+    vocab_size: int,
+) -> Dict[int, bytes]:
+    vocab: Dict[int, bytes] = {i: bytes([i]) for i in range(256)}
+    cur_id = 256
+
+    for left, right in merges:
+        vocab[cur_id] = left + right
+        cur_id += 1
+
+    for s in special_tokens:
+        vocab[cur_id] = s.encode("utf-8")
+        cur_id += 1
+
+    if len(vocab) > vocab_size:
+        vocab = dict(list(vocab.items())[:vocab_size])
+
+    return vocab
+
+
+class _ChunkWorker(Process):
+    def __init__(
+        self,
+        worker_id: int,
+        conn: Connection,
+        input_path: str,
+        chunk: ChunkSpec,
+        special_tokens: Sequence[str],
+        pat: str,
+        decode_errors: str,
+    ) -> None:
+        super().__init__(daemon=True)
+        self.worker_id = worker_id
+        self._conn = conn
+        self._input_path = input_path
+        self._chunk = chunk
+        self._special_tokens = list(special_tokens)
+        self._pat = pat
+        self._decode_errors = decode_errors
+
+    def run(self) -> None:
+        try:
+            sequences = _load_sequences_for_chunk(
+                self._input_path,
+                self._chunk,
+                self._special_tokens,
+                self._pat,
+                self._decode_errors,
+            )
+        except Exception as exc:  # pragma: no cover - defensive reporting
+            try:
+                self._conn.send(("error", repr(exc)))
+            finally:
+                self._conn.close()
+            return
+
+        self._conn.send(("ready", len(sequences)))
+
+        while True:
+            try:  # Listen for commands
+                message = self._conn.recv()
+            except EOFError:
+                break
+
+            command = message[0]
+            if command == "count_pairs":
+                counts = _count_pairs_in_sequences(sequences)
+                self._conn.send(("pairs", counts))
+            elif command == "apply_merge":
+                best_l, best_r = message[1]
+                merges = _apply_merge_to_sequences(sequences, best_l, best_r)
+                self._conn.send(("merged", merges))
+            elif command == "shutdown":
+                self._conn.close()
+                break
+            else:  # pragma: no cover - unexpected command
+                self._conn.send(("error", f"unknown command: {command}"))
+
+
+
+def _spawn_chunk_workers(
+    input_path: str,
+    chunk_specs: Sequence[ChunkSpec],
+    special_tokens: Sequence[str],
+    pat: str,
+    decode_errors: str,
+) -> List[Tuple[Connection, _ChunkWorker]]:
+    workers: List[Tuple[Connection, _ChunkWorker]] = []
+    for worker_id, chunk in enumerate(chunk_specs):
+        parent_conn, child_conn = Pipe()
+        worker = _ChunkWorker(
+            worker_id=worker_id,
+            conn=child_conn,
+            input_path=input_path,
+            chunk=chunk,
+            special_tokens=special_tokens,
+            pat=pat,
+            decode_errors=decode_errors,
+        )
+        worker.start()
+        child_conn.close()
+
+        status = parent_conn.recv()
+        if status[0] == "error":
+            worker.join(timeout=5)
+            raise RuntimeError(f"Worker {worker_id} failed to start: {status[1]}")
+        LOGGER.debug(
+            "Worker %d ready with %d sequences (chunk=%s)",
+            worker_id,
+            status[1],
+            chunk,
+        )
+        workers.append((parent_conn, worker))
+
+    return workers
+
+
+
+def _shutdown_workers(workers: Sequence[Tuple[Connection, _ChunkWorker]]) -> None:
+    for conn, _ in workers:
+        try:
+            conn.send(("shutdown", None))
+        except (EOFError, BrokenPipeError):
+            continue
+
+    for conn, worker in workers:
+        conn.close()
+        worker.join(timeout=5)
+
+
+
+def _train_bpe_single_process(
     input_path: str,
     vocab_size: int,
     special_tokens: List[str],
@@ -259,24 +556,7 @@ def train_bpe(
             profile = None
 
 
-    # 4) 组装最终 vocab：0..255 → 合并产物（按 merges 顺序）→ special tokens
-    vocab: Dict[int, bytes] = {i: bytes([i]) for i in range(256)}
-    cur_id = 256
-
-    created_tokens: List[bytes] = []
-    for l, r in merges:
-        tok = l + r
-        vocab[cur_id] = tok
-        created_tokens.append(tok)
-        cur_id += 1
-
-    for s in special_tokens:
-        vocab[cur_id] = s.encode("utf-8")
-        cur_id += 1
-
-    # 防御性截断（通常不会触发，因为 max_new_tokens 已控制）
-    if len(vocab) > vocab_size:
-        vocab = dict(list(vocab.items())[:vocab_size])
+    vocab = _build_vocab_from_merges(merges, special_tokens, vocab_size)
 
     LOGGER.info(
         "Final vocabulary size: %d (merges=%d, special_tokens=%d)",
@@ -285,6 +565,172 @@ def train_bpe(
         len(special_tokens),
     )
     return vocab, merges
+def _train_bpe_parallel(
+    input_path: str,
+    vocab_size: int,
+    special_tokens: List[str],
+    pat: str,
+    decode_errors: str,
+    profile: Optional[cProfile.Profile],
+    profile_limit: Optional[int],
+    profile_output: Optional[Path],
+    profile_entries: int,
+    num_workers: int,
+) -> Tuple[Dict[int, bytes], List[Tuple[bytes, bytes]]]:
+    max_new_tokens = max(0, vocab_size - 256 - len(special_tokens))
+    if max_new_tokens == 0:
+        vocab = _build_vocab_from_merges([], special_tokens, vocab_size)
+        LOGGER.info("No room for new merges; returning base vocab with %d tokens", len(vocab))
+        return vocab, []
+
+    chunk_specs = _compute_chunk_specs(input_path, num_workers, special_tokens)
+    LOGGER.info("Launching %d worker processes over %d chunks", num_workers, len(chunk_specs))
+    workers = _spawn_chunk_workers(
+        input_path=input_path,
+        chunk_specs=chunk_specs,
+        special_tokens=special_tokens,
+        pat=pat,
+        decode_errors=decode_errors,
+    )
+
+    try:
+        for conn, _ in workers:
+            conn.send(("count_pairs", None))
+
+        pair_counts: Counter[Tuple[bytes, bytes]] = Counter()
+        for conn, _ in workers:
+            kind, payload = conn.recv()
+            if kind == "pairs":
+                pair_counts.update(payload)
+            else:
+                raise RuntimeError(f"Worker failed to provide pair counts: {kind}")
+
+        merges: List[Tuple[bytes, bytes]] = []
+        profile_cutoff = None
+        if profile is not None and profile_limit is not None and profile_limit > 0:
+            profile_cutoff = profile_limit
+            LOGGER.info("Profiling limited to first %d merge iterations", profile_limit)
+
+        for step in range(max_new_tokens):
+            if not pair_counts:
+                LOGGER.info("Stopping early at step %d due to lack of merge candidates", step)
+                break
+
+            (best_l, best_r), best_freq = pair_counts.most_common(1)[0]
+            merges.append((best_l, best_r))
+
+            for conn, _ in workers:
+                conn.send(("apply_merge", (best_l, best_r)))
+
+            total_merges = 0
+            for conn, _ in workers:
+                kind, payload = conn.recv()
+                if kind == "merged":
+                    total_merges += payload
+                elif kind == "error":
+                    raise RuntimeError(f"Worker error during merge: {payload}")
+                else:
+                    raise RuntimeError(f"Unexpected worker response: {kind}")
+
+            if total_merges == 0:
+                LOGGER.info("Stopping early at step %d because merge pair was absent", step)
+                break
+
+            for conn, _ in workers:
+                conn.send(("count_pairs", None))
+
+            pair_counts = Counter()
+            for conn, _ in workers:
+                kind, payload = conn.recv()
+                if kind == "pairs":
+                    pair_counts.update(payload)
+                elif kind == "error":
+                    raise RuntimeError(f"Worker error during recount: {payload}")
+                else:
+                    raise RuntimeError(f"Unexpected worker response: {kind}")
+
+            if LOGGER.isEnabledFor(logging.DEBUG):
+                top_pairs = [
+                    {"pair": list(left + right), "freq": freq}
+                    for (left, right), freq in pair_counts.most_common(3)
+                ]
+                LOGGER.debug("Top merge candidates: %s", top_pairs)
+
+            if step < 5 or step % 500 == 0 or step + 1 == max_new_tokens:
+                LOGGER.info(
+                    "[BPE] Step %d/%d, best_pair=%s, freq=%d",
+                    step,
+                    max_new_tokens,
+                    list(best_l + best_r),
+                    best_freq,
+                )
+
+            if profile_cutoff is not None and profile is not None and step + 1 >= profile_cutoff:
+                profile.disable()
+                setattr(profile, "_snapshot_written", True)
+                if profile_output is not None:
+                    write_profile_stats(profile, profile_output, entries=profile_entries)
+                LOGGER.info("Profiler disabled after %d merge iterations", step + 1)
+                profile_cutoff = None
+                profile = None
+
+        vocab = _build_vocab_from_merges(merges, special_tokens, vocab_size)
+        LOGGER.info(
+            "Final vocabulary size: %d (merges=%d, special_tokens=%d)",
+            len(vocab),
+            len(merges),
+            len(special_tokens),
+        )
+        return vocab, merges
+    finally:
+        _shutdown_workers(workers)
+
+
+def train_bpe(
+    input_path: str,
+    vocab_size: int,
+    special_tokens: List[str],
+    pat: str = DEFAULT_PAT,
+    decode_errors: str = "strict",
+    profile: Optional[cProfile.Profile] = None,
+    profile_limit: Optional[int] = None,
+    profile_output: Optional[Path] = None,
+    profile_entries: int = 30,
+    num_workers: Optional[int] = None,
+) -> Tuple[Dict[int, bytes], List[Tuple[bytes, bytes]]]:
+    worker_count = num_workers if num_workers is not None else os.cpu_count() or 1
+    if worker_count < 1:
+        worker_count = 1
+
+    if worker_count == 1:
+        return _train_bpe_single_process(
+            input_path=input_path,
+            vocab_size=vocab_size,
+            special_tokens=special_tokens,
+            pat=pat,
+            decode_errors=decode_errors,
+            profile=profile,
+            profile_limit=profile_limit,
+            profile_output=profile_output,
+            profile_entries=profile_entries,
+        )
+
+    if profile is not None:
+        LOGGER.warning("cProfile only captures coordinator overhead when running with workers")
+
+    return _train_bpe_parallel(
+        input_path=input_path,
+        vocab_size=vocab_size,
+        special_tokens=special_tokens,
+        pat=pat,
+        decode_errors=decode_errors,
+        profile=profile,
+        profile_limit=profile_limit,
+        profile_output=profile_output,
+        profile_entries=profile_entries,
+        num_workers=worker_count,
+    )
+
 
 def main() -> None:
     project_root = Path(__file__).resolve().parent
@@ -293,6 +739,7 @@ def main() -> None:
     parser.add_argument("--profile-output", type=str, help="File to store profiling summary (defaults to first_try_cprofile.log).")
     parser.add_argument("--profile-entries", type=int, default=30, help="Number of entries to include in the profiling report.")
     parser.add_argument("--profile-first-steps", type=int, default=50, help="Number of merge iterations to profile (use 0 for full run).")
+    parser.add_argument("--workers", type=int, help="Number of worker processes to use (default: os.cpu_count()).")
     args = parser.parse_args()
 
     log_file = project_root / "first_try.log"
@@ -300,6 +747,10 @@ def main() -> None:
     profile_output = Path(args.profile_output) if args.profile_output else project_root / "first_try_cprofile.log"
     entries = args.profile_entries if args.profile_entries > 0 else 30
     profile_limit = args.profile_first_steps if args.profile_first_steps > 0 else None
+
+    auto_workers = os.cpu_count() or 1
+    worker_count = auto_workers if args.workers is None else max(1, args.workers)
+    LOGGER.info("Worker processes requested: %d", worker_count)
 
     setup_logging(log_file)
     LOGGER.info("Starting byte-level BPE training")
@@ -310,13 +761,14 @@ def main() -> None:
         profile_limit_override: Optional[int] = None,
     ) -> Tuple[Dict[int, bytes], List[Tuple[bytes, bytes]]]:
         return train_bpe(
-            input_path=r"D:\Projects\assignment1-basics\data\TinyStoriesV2-GPT4-valid.txt",
+            input_path="D:/Projects/assignment1-basics/data/TinyStoriesV2-GPT4-valid.txt",
             vocab_size=10000,
             special_tokens=["<|endoftext|>"],
             profile=profile_obj,
             profile_limit=profile_limit_override,
             profile_output=profile_output if profile_obj is not None else None,
             profile_entries=entries,
+            num_workers=worker_count,
         )
 
     if args.profile == "cprofile":
