@@ -7,9 +7,10 @@ from collections import Counter
 from dataclasses import dataclass
 from itertools import islice
 from multiprocessing import Pipe, Process
-from multiprocessing.connection import Connection, wait
+from multiprocessing.connection import Connection
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+import threading
 
 import regex as re
 
@@ -291,6 +292,28 @@ def _apply_merge_to_sequences(
     return merges_applied, dict(delta_counts)
 
 
+def _apply_batch_merge_to_sequences(
+    sequences: Sequence[List[bytes]],
+    merge_pairs: List[Tuple[bytes, bytes]],
+) -> Tuple[List[int], Dict[Tuple[bytes, bytes], int]]:
+    """Apply multiple merges sequentially and return aggregated deltas."""
+    merges_applied_list = []
+    delta_counts: Counter[Tuple[bytes, bytes]] = Counter()
+
+    for best_l, best_r in merge_pairs:
+        merges_applied, delta = _apply_merge_to_sequences(sequences, best_l, best_r)
+        merges_applied_list.append(merges_applied)
+        delta_counts.update(delta)
+
+    # Remove zero deltas
+    if delta_counts:
+        zero_keys = [pair for pair, delta in delta_counts.items() if delta == 0]
+        for pair in zero_keys:
+            del delta_counts[pair]
+
+    return merges_applied_list, dict(delta_counts)
+
+
 def _build_vocab_from_merges(
     merges: Sequence[Tuple[bytes, bytes]],
     special_tokens: Sequence[str],
@@ -365,6 +388,10 @@ class _ChunkWorker(Process):
                 best_l, best_r = message[1]
                 merges, delta = _apply_merge_to_sequences(sequences, best_l, best_r)
                 self._conn.send(("merged", (merges, delta)))
+            elif command == "apply_merge_batch":
+                merge_pairs = message[1]
+                merges_list, delta = _apply_batch_merge_to_sequences(sequences, merge_pairs)
+                self._conn.send(("merged_batch", (merges_list, delta)))
             elif command == "shutdown":
                 self._conn.close()
                 break
@@ -421,6 +448,63 @@ def _shutdown_workers(workers: Sequence[Tuple[Connection, _ChunkWorker]]) -> Non
     for conn, worker in workers:
         conn.close()
         worker.join(timeout=5)
+
+
+def _async_broadcast(workers: Sequence[Tuple[Connection, _ChunkWorker]], message: Tuple) -> None:
+    """Send message to all workers asynchronously using threads."""
+    errors = []
+
+    def send_to_worker(conn: Connection, worker_id: int):
+        try:
+            conn.send(message)
+        except (EOFError, BrokenPipeError) as e:
+            errors.append((worker_id, e))
+
+    threads = []
+    for idx, (conn, _) in enumerate(workers):
+        thread = threading.Thread(target=send_to_worker, args=(conn, idx))
+        thread.start()
+        threads.append(thread)
+
+    # Wait for all sends to complete
+    for thread in threads:
+        thread.join()
+
+    if errors:
+        LOGGER.warning("Broadcast errors to %d workers: %s", len(errors), errors[:3])
+
+
+def _select_best_pairs_batch(
+    pair_heap: List[Tuple[int, Tuple[bytes, bytes]]],
+    pair_counts: Counter[Tuple[bytes, bytes]],
+    batch_size: int,
+) -> List[Tuple[bytes, bytes]]:
+    """Select top batch_size pairs from heap, validating against current counts."""
+    selected_pairs = []
+    temp_heap = []
+
+    while len(selected_pairs) < batch_size and pair_heap:
+        neg_freq, pair = heapq.heappop(pair_heap)
+        current = pair_counts.get(pair)
+
+        if current is None:
+            # Pair no longer exists
+            continue
+
+        if current != -neg_freq:
+            # Frequency changed, re-insert with updated count
+            heapq.heappush(pair_heap, (-current, pair))
+            continue
+
+        # Valid pair, add to batch
+        selected_pairs.append(pair)
+        temp_heap.append((neg_freq, pair))
+
+    # Put selected pairs back for tracking (they'll be removed after merge)
+    for item in temp_heap:
+        heapq.heappush(pair_heap, item)
+
+    return selected_pairs
 
 
 
@@ -617,6 +701,7 @@ def _train_bpe_parallel(
     profile_output: Optional[Path],
     profile_entries: int,
     num_workers: int,
+    merge_batch_size: int = 1,
 ) -> Tuple[Dict[int, bytes], List[Tuple[bytes, bytes]]]:
     max_new_tokens = max(0, vocab_size - 256 - len(special_tokens))
     if max_new_tokens == 0:
@@ -635,8 +720,8 @@ def _train_bpe_parallel(
     )
 
     try:
-        for conn, _ in workers:
-            conn.send(("count_pairs", None))
+        # Async broadcast initial pair count request
+        _async_broadcast(workers, ("count_pairs", None))
 
         pair_counts: Counter[Tuple[bytes, bytes]] = Counter()
         for conn, _ in workers:
@@ -654,55 +739,75 @@ def _train_bpe_parallel(
             profile_cutoff = profile_limit
             LOGGER.info("Profiling limited to first %d merge iterations", profile_limit)
 
-
-        for step in range(max_new_tokens):
+        step = 0
+        while step < max_new_tokens:
             if not pair_counts:
                 LOGGER.info("Stopping early at step %d due to lack of merge candidates", step)
                 break
 
-            while pair_heap:
-                neg_freq, pair = heapq.heappop(pair_heap)
-                current = pair_counts.get(pair)
-                if current is None:
-                    continue
-                if current != -neg_freq:
-                    heapq.heappush(pair_heap, (-current, pair))
-                    continue
-                best_l, best_r = pair
-                best_freq = current
-                break
+            # Select batch of pairs to merge
+            current_batch_size = min(merge_batch_size, max_new_tokens - step)
+            if merge_batch_size == 1:
+                # Single merge mode (original behavior)
+                while pair_heap:
+                    neg_freq, pair = heapq.heappop(pair_heap)
+                    current = pair_counts.get(pair)
+                    if current is None:
+                        continue
+                    if current != -neg_freq:
+                        heapq.heappush(pair_heap, (-current, pair))
+                        continue
+                    best_l, best_r = pair
+                    best_freq = current
+                    break
+                else:
+                    LOGGER.info("Stopping early at step %d because heap was exhausted", step)
+                    break
+
+                batch_pairs = [(best_l, best_r)]
+                batch_freqs = [best_freq]
             else:
-                LOGGER.info("Stopping early at step %d because heap was exhausted", step)
-                break
+                # Batch merge mode
+                batch_pairs = _select_best_pairs_batch(pair_heap, pair_counts, current_batch_size)
+                if not batch_pairs:
+                    LOGGER.info("Stopping early at step %d because no valid pairs found", step)
+                    break
+                batch_freqs = [pair_counts.get(pair, 0) for pair in batch_pairs]
 
-            merges.append((best_l, best_r))
+            merges.extend(batch_pairs)
 
-            for conn, _ in workers:
-                conn.send(("apply_merge", (best_l, best_r)))
+            # Async broadcast merge command
+            if merge_batch_size == 1:
+                _async_broadcast(workers, ("apply_merge", batch_pairs[0]))
+            else:
+                _async_broadcast(workers, ("apply_merge_batch", batch_pairs))
 
+            # Synchronous barrier: wait for all workers to respond
             total_merges = 0
-            pending_merge = {conn for conn, _ in workers}
             delta_accumulator: Counter[Tuple[bytes, bytes]] = Counter()
 
-            while pending_merge:
-                ready = wait(list(pending_merge))
-                for conn in ready:
-                    kind, payload = conn.recv()
-                    pending_merge.remove(conn)
-                    if kind == "merged":
-                        merges_applied, delta = payload
-                        total_merges += merges_applied
-                        if delta:
-                            delta_accumulator.update(delta)
-                    elif kind == "error":
-                        raise RuntimeError(f"Worker error during merge: {payload}")
-                    else:
-                        raise RuntimeError(f"Unexpected worker response: {kind}")
+            for conn, _ in workers:
+                kind, payload = conn.recv()
+                if merge_batch_size == 1 and kind == "merged":
+                    merges_applied, delta = payload
+                    total_merges += merges_applied
+                    if delta:
+                        delta_accumulator.update(delta)
+                elif kind == "merged_batch":
+                    merges_list, delta = payload
+                    total_merges += sum(merges_list)
+                    if delta:
+                        delta_accumulator.update(delta)
+                elif kind == "error":
+                    raise RuntimeError(f"Worker error during merge: {payload}")
+                else:
+                    raise RuntimeError(f"Unexpected worker response: {kind}")
 
             if total_merges == 0:
                 LOGGER.info("Stopping early at step %d because merge pair was absent", step)
                 break
 
+            # Update pair counts with deltas
             for pair, change in delta_accumulator.items():
                 if change == 0:
                     continue
@@ -713,28 +818,40 @@ def _train_bpe_parallel(
                 else:
                     pair_counts.pop(pair, None)
 
+            # Remove merged pairs from counts (they have freq 0 now)
+            for merged_pair in batch_pairs:
+                pair_counts.pop(merged_pair, None)
 
             if LOGGER.isEnabledFor(logging.DEBUG):
-                debug_pairs = [{"pair": list(best_l + best_r), "freq": best_freq}]
-                for (left, right), freq in _peek_top_pairs(pair_heap, pair_counts, limit=2):
-                    debug_pairs.append({"pair": list(left + right), "freq": freq})
-                LOGGER.debug("Top merge candidates: %s", debug_pairs)
+                debug_pairs = []
+                for pair, freq in zip(batch_pairs, batch_freqs):
+                    debug_pairs.append({"pair": list(pair[0] + pair[1]), "freq": freq})
+                top_remaining = _peek_top_pairs(pair_heap, pair_counts, limit=2)
+                for pair, freq in top_remaining:
+                    debug_pairs.append({"pair": list(pair[0] + pair[1]), "freq": freq})
+                LOGGER.debug("Merged pairs and top remaining: %s", debug_pairs)
 
-            if step < 5 or step % 500 == 0 or step + 1 == max_new_tokens:
+            # Log progress (show first pair in batch)
+            if step < 5 or step % 500 == 0 or step + current_batch_size >= max_new_tokens:
+                best_pair = batch_pairs[0]
+                best_freq = batch_freqs[0]
                 LOGGER.info(
-                    "[BPE] Step %d/%d, best_pair=%s, freq=%d",
+                    "[BPE] Step %d/%d (batch_size=%d), best_pair=%s, freq=%d",
                     step,
                     max_new_tokens,
-                    list(best_l + best_r),
+                    current_batch_size,
+                    list(best_pair[0] + best_pair[1]),
                     best_freq,
                 )
 
-            if profile_cutoff is not None and profile is not None and step + 1 >= profile_cutoff:
+            step += current_batch_size
+
+            if profile_cutoff is not None and profile is not None and step >= profile_cutoff:
                 profile.disable()
                 setattr(profile, "_snapshot_written", True)
                 if profile_output is not None:
                     write_profile_stats(profile, profile_output, entries=profile_entries)
-                LOGGER.info("Profiler disabled after %d merge iterations", step + 1)
+                LOGGER.info("Profiler disabled after %d merge iterations", step)
                 profile_cutoff = None
                 profile = None
 
@@ -761,6 +878,7 @@ def train_bpe(
     profile_output: Optional[Path] = None,
     profile_entries: int = 30,
     num_workers: Optional[int] = None,
+    merge_batch_size: int = 1,
 ) -> Tuple[Dict[int, bytes], List[Tuple[bytes, bytes]]]:
     worker_count = num_workers if num_workers is not None else os.cpu_count() or 1
     if worker_count < 1:
@@ -782,6 +900,9 @@ def train_bpe(
     if profile is not None:
         LOGGER.warning("cProfile only captures coordinator overhead when running with workers")
 
+    if merge_batch_size > 1:
+        LOGGER.info("Using batch merge optimization with batch_size=%d", merge_batch_size)
+
     return _train_bpe_parallel(
         input_path=input_path,
         vocab_size=vocab_size,
@@ -793,6 +914,7 @@ def train_bpe(
         profile_output=profile_output,
         profile_entries=profile_entries,
         num_workers=worker_count,
+        merge_batch_size=merge_batch_size,
     )
 
 
@@ -804,6 +926,7 @@ def main() -> None:
     parser.add_argument("--profile-entries", type=int, default=30, help="Number of entries to include in the profiling report.")
     parser.add_argument("--profile-first-steps", type=int, default=2000, help="Number of merge iterations to profile (use 0 for full run).")
     parser.add_argument("--workers", type=int, help="Number of worker processes to use (default: os.cpu_count()).")
+    parser.add_argument("--batch-size", type=int, default=16, help="Number of pairs to merge per iteration (default: 1, recommended: 10-50 for speedup).")
     args = parser.parse_args()
 
     log_file = project_root / "first_try.log"
@@ -816,6 +939,10 @@ def main() -> None:
     worker_count = auto_workers if args.workers is None else max(1, args.workers)
     LOGGER.info("Worker processes requested: %d", worker_count)
 
+    batch_size = max(1, args.batch_size)
+    if batch_size > 1:
+        LOGGER.info("Batch merge size: %d", batch_size)
+
     setup_logging(log_file)
     LOGGER.info("Starting byte-level BPE training")
     LOGGER.info("Log file: %s", log_file)
@@ -825,7 +952,7 @@ def main() -> None:
         profile_limit_override: Optional[int] = None,
     ) -> Tuple[Dict[int, bytes], List[Tuple[bytes, bytes]]]:
         return train_bpe(
-            input_path="D:\\code\\assignment1-basics\\data\\TinyStoriesV2-GPT4-valid.txt",
+            input_path="/root/autodl-tmp/TinyStoriesV2-GPT4-train.txt",
             vocab_size=10000,
             special_tokens=["<|endoftext|>"],
             profile=profile_obj,
@@ -833,6 +960,7 @@ def main() -> None:
             profile_output=profile_output if profile_obj is not None else None,
             profile_entries=entries,
             num_workers=worker_count,
+            merge_batch_size=batch_size,
         )
 
     if args.profile == "cprofile":
