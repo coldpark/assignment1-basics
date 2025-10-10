@@ -2,6 +2,7 @@
 import cProfile
 import logging
 import heapq
+import json
 import os
 from collections import Counter
 from dataclasses import dataclass
@@ -52,7 +53,7 @@ def find_chunk_boundaries(
         file_obj.seek(initial_position)
         while True:
             mini_chunk = file_obj.read(mini_chunk_size)
-            if mini_chunk == b"":
+            if mini_chunk == b"": # file.read(...) returns b"" when it has reached end-of-file (EOF)
                 chunk_boundaries[bi] = file_size
                 break
 
@@ -75,6 +76,7 @@ def _filtered_segments_from_bytes(
     specials_b_sorted = sorted(specials_b, key=len, reverse=True)
 
     if specials_b_sorted:
+        # special tokens as separate segments
         split_pat_b = b"(" + b"|".join(re.escape(t) for t in specials_b_sorted) + b")"
         parts = re.split(split_pat_b, data)
     else:
@@ -89,6 +91,7 @@ def _filtered_segments_from_bytes(
             continue
 
         text = part.decode("utf-8", errors=decode_errors)
+        # collect all matches of the filtering pattern
         kept = "".join(m.group(0) for m in re.finditer(pat, text))
         kept_b = kept.encode("utf-8")
         if kept_b:
@@ -168,7 +171,7 @@ def _peek_top_pairs(
         heapq.heappush(heap, item)
     return results
 
-
+# mark boundaries for splitting
 def _compute_chunk_specs(
     input_path: str,
     desired_chunks: int,
@@ -220,7 +223,9 @@ def _load_sequences_for_chunk(
         f.seek(chunk.start)
         data = f.read(length)
 
+    # seperate text by specials
     segments = _filtered_segments_from_bytes(data, special_tokens, pat, decode_errors)
+    # transfer text to byte tokens
     sequences = _segments_to_sequences(segments)
 
     if sequences and sequences[-1] != []:
@@ -645,6 +650,7 @@ def _train_bpe_parallel(
                 pair_counts.update(payload)
             else:
                 raise RuntimeError(f"Worker failed to provide pair counts: {kind}")
+        # Negating counts makes the min-heap behave like a max-heap: when you pop from the heap you get the largest original count first
         pair_heap: List[Tuple[int, Tuple[bytes, bytes]]] = [(-count, pair) for pair, count in pair_counts.items()]
         heapq.heapify(pair_heap)
 
@@ -659,12 +665,14 @@ def _train_bpe_parallel(
             if not pair_counts:
                 LOGGER.info("Stopping early at step %d due to lack of merge candidates", step)
                 break
-
+            
+            #update best pair from heap
             while pair_heap:
                 neg_freq, pair = heapq.heappop(pair_heap)
                 current = pair_counts.get(pair)
                 if current is None:
                     continue
+                # 当序列中把某些相邻token合并成新token之后，原来以这些token为边界的pair可能被删除或变为新的pair，从而导致计数下降
                 if current != -neg_freq:
                     heapq.heappush(pair_heap, (-current, pair))
                     continue
@@ -796,13 +804,33 @@ def train_bpe(
     )
 
 
+def _load_input_path_from_config(config_file: Path) -> str:
+    try:
+        with config_file.open("r", encoding="utf-8") as fh:
+            config = json.load(fh)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Configuration file not found: {config_file}") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in configuration file: {config_file}") from exc
+
+    raw_input_path = config.get("input_path")
+    if not raw_input_path:
+        raise ValueError(f"`input_path` missing in configuration file: {config_file}")
+
+    resolved_path = Path(raw_input_path)
+    if not resolved_path.is_absolute():
+        resolved_path = (config_file.parent / resolved_path).resolve()
+
+    return str(resolved_path)
+
+
 def main() -> None:
     project_root = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description="Train byte-level BPE with optional profiling support.")
     parser.add_argument("--profile", choices=["none", "cprofile"], default="cprofile", help="Enable runtime profiling (default: cprofile).")
     parser.add_argument("--profile-output", type=str, help="File to store profiling summary (defaults to first_try_cprofile.log).")
     parser.add_argument("--profile-entries", type=int, default=30, help="Number of entries to include in the profiling report.")
-    parser.add_argument("--profile-first-steps", type=int, default=2000, help="Number of merge iterations to profile (use 0 for full run).")
+    parser.add_argument("--profile-first-steps", type=int, default=500, help="Number of merge iterations to profile (use 0 for full run).")
     parser.add_argument("--workers", type=int, help="Number of worker processes to use (default: os.cpu_count()).")
     args = parser.parse_args()
 
@@ -820,12 +848,16 @@ def main() -> None:
     LOGGER.info("Starting byte-level BPE training")
     LOGGER.info("Log file: %s", log_file)
 
+    config_file = project_root / "first_try_config.json"
+    input_path = _load_input_path_from_config(config_file)
+    LOGGER.info("Using input data file: %s", input_path)
+
     def execute_training(
         profile_obj: Optional[cProfile.Profile] = None,
         profile_limit_override: Optional[int] = None,
     ) -> Tuple[Dict[int, bytes], List[Tuple[bytes, bytes]]]:
         return train_bpe(
-            input_path="D:\\code\\assignment1-basics\\data\\TinyStoriesV2-GPT4-valid.txt",
+            input_path=input_path,
             vocab_size=10000,
             special_tokens=["<|endoftext|>"],
             profile=profile_obj,
