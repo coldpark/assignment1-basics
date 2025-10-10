@@ -5,12 +5,14 @@ import heapq
 import json
 import os
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 from multiprocessing import Pipe, Process
 from multiprocessing.connection import Connection, wait
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+from time import perf_counter
 
 import regex as re
 
@@ -24,6 +26,51 @@ DEFAULT_PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(
 class ChunkSpec:
     start: int
     end: int
+
+
+@dataclass
+class WorkerMetrics:
+    worker_id: int
+    chunk: ChunkSpec
+    sequence_count: int = 0
+    load_time: Optional[float] = None
+    initial_count_time: Optional[float] = None
+    merge_timings: List[float] = field(default_factory=list)
+    merges_processed: int = 0
+    delta_entries_total: int = 0
+    delta_updates_total: int = 0
+
+    def record_merge(self, elapsed: Optional[float], delta_entries: int, delta_updates: int) -> None:
+        if elapsed is not None:
+            self.merge_timings.append(elapsed)
+        self.merges_processed += 1
+        self.delta_entries_total += delta_entries
+        self.delta_updates_total += delta_updates
+
+    @property
+    def avg_merge_time(self) -> Optional[float]:
+        if not self.merge_timings:
+            return None
+        return sum(self.merge_timings) / len(self.merge_timings)
+
+    @property
+    def max_merge_time(self) -> Optional[float]:
+        if not self.merge_timings:
+            return None
+        return max(self.merge_timings)
+
+
+@dataclass
+class WorkerHandle:
+    worker_id: int
+    conn: Connection
+    process: Process
+    chunk: ChunkSpec
+    metrics: WorkerMetrics
+
+
+def _format_seconds(value: Optional[float]) -> str:
+    return f"{value:.3f}s" if value is not None else "N/A"
 
 
 def find_chunk_boundaries(
@@ -340,6 +387,7 @@ class _ChunkWorker(Process):
 
     def run(self) -> None:
         try:
+            load_start = perf_counter()
             sequences = _load_sequences_for_chunk(
                 self._input_path,
                 self._chunk,
@@ -347,6 +395,7 @@ class _ChunkWorker(Process):
                 self._pat,
                 self._decode_errors,
             )
+            load_time = perf_counter() - load_start
         except Exception as exc:  # pragma: no cover - defensive reporting
             try:
                 self._conn.send(("error", repr(exc)))
@@ -354,7 +403,16 @@ class _ChunkWorker(Process):
                 self._conn.close()
             return
 
-        self._conn.send(("ready", len(sequences)))
+        self._conn.send(
+            (
+                "ready",
+                {
+                    "sequence_count": len(sequences),
+                    "load_time": load_time,
+                    "worker_id": self.worker_id,
+                },
+            )
+        )
 
         while True:
             try:  # Listen for commands
@@ -364,12 +422,38 @@ class _ChunkWorker(Process):
 
             command = message[0]
             if command == "count_pairs":
+                count_start = perf_counter()
                 counts = _count_pairs_in_sequences(sequences)
-                self._conn.send(("pairs", counts))
+                elapsed = perf_counter() - count_start
+                self._conn.send(
+                    (
+                        "pairs",
+                        {
+                            "counts": counts,
+                            "elapsed": elapsed,
+                            "worker_id": self.worker_id,
+                        },
+                    )
+                )
             elif command == "apply_merge":
+                merge_start = perf_counter()
                 best_l, best_r = message[1]
                 merges, delta = _apply_merge_to_sequences(sequences, best_l, best_r)
-                self._conn.send(("merged", (merges, delta)))
+                elapsed = perf_counter() - merge_start
+                delta_entries = len(delta)
+                delta_updates = sum(abs(change) for change in delta.values()) if delta else 0
+                self._conn.send(
+                    (
+                        "merged",
+                        {
+                            "result": (merges, delta),
+                            "elapsed": elapsed,
+                            "worker_id": self.worker_id,
+                            "delta_entries": delta_entries,
+                            "delta_updates": delta_updates,
+                        },
+                    )
+                )
             elif command == "shutdown":
                 self._conn.close()
                 break
@@ -384,8 +468,8 @@ def _spawn_chunk_workers(
     special_tokens: Sequence[str],
     pat: str,
     decode_errors: str,
-) -> List[Tuple[Connection, _ChunkWorker]]:
-    workers: List[Tuple[Connection, _ChunkWorker]] = []
+) -> List[WorkerHandle]:
+    workers: List[WorkerHandle] = []
     for worker_id, chunk in enumerate(chunk_specs):
         parent_conn, child_conn = Pipe()
         worker = _ChunkWorker(
@@ -404,28 +488,49 @@ def _spawn_chunk_workers(
         if status[0] == "error":
             worker.join(timeout=5)
             raise RuntimeError(f"Worker {worker_id} failed to start: {status[1]}")
+        if status[0] != "ready":
+            worker.join(timeout=5)
+            raise RuntimeError(f"Worker {worker_id} returned unexpected status: {status[0]}")
+
+        ready_payload = status[1]
+        metrics = WorkerMetrics(worker_id=worker_id, chunk=chunk)
+        if isinstance(ready_payload, dict):
+            metrics.sequence_count = int(ready_payload.get("sequence_count", 0))
+            metrics.load_time = ready_payload.get("load_time")
+        else:
+            metrics.sequence_count = int(ready_payload)
+
         LOGGER.debug(
-            "Worker %d ready with %d sequences (chunk=%s)",
+            "Worker %d ready with %d sequences (chunk=%s, load_time=%s)",
             worker_id,
-            status[1],
+            metrics.sequence_count,
             chunk,
+            _format_seconds(metrics.load_time),
         )
-        workers.append((parent_conn, worker))
+        workers.append(
+            WorkerHandle(
+                worker_id=worker_id,
+                conn=parent_conn,
+                process=worker,
+                chunk=chunk,
+                metrics=metrics,
+            )
+        )
 
     return workers
 
 
 
-def _shutdown_workers(workers: Sequence[Tuple[Connection, _ChunkWorker]]) -> None:
-    for conn, _ in workers:
+def _shutdown_workers(workers: Sequence[WorkerHandle]) -> None:
+    for handle in workers:
         try:
-            conn.send(("shutdown", None))
+            handle.conn.send(("shutdown", None))
         except (EOFError, BrokenPipeError):
             continue
 
-    for conn, worker in workers:
-        conn.close()
-        worker.join(timeout=5)
+    for handle in workers:
+        handle.conn.close()
+        handle.process.join(timeout=5)
 
 
 
@@ -640,16 +745,54 @@ def _train_bpe_parallel(
     )
 
     try:
-        for conn, _ in workers:
-            conn.send(("count_pairs", None))
+        conn_to_handle = {handle.conn: handle for handle in workers}
+
+        for handle in workers:
+            handle.conn.send(("count_pairs", None))
 
         pair_counts: Counter[Tuple[bytes, bytes]] = Counter()
-        for conn, _ in workers:
-            kind, payload = conn.recv()
-            if kind == "pairs":
-                pair_counts.update(payload)
-            else:
-                raise RuntimeError(f"Worker failed to provide pair counts: {kind}")
+        pending_counts = {handle.conn for handle in workers}
+        count_collection_start = perf_counter()
+        while pending_counts:
+            ready = wait(list(pending_counts))
+            for conn in ready:
+                pending_counts.remove(conn)
+                kind, payload = conn.recv()
+                handle = conn_to_handle[conn]
+                if kind == "pairs":
+                    if isinstance(payload, dict):
+                        counts = payload.get("counts") or {}
+                        elapsed = payload.get("elapsed")
+                        if elapsed is not None:
+                            handle.metrics.initial_count_time = elapsed
+                    else:
+                        counts = payload
+                        elapsed = None
+                    pair_counts.update(counts)
+                elif kind == "error":
+                    raise RuntimeError(f"Worker failed to provide pair counts: {payload}")
+                else:
+                    raise RuntimeError(f"Worker failed to provide pair counts: {kind}")
+        initial_count_elapsed = perf_counter() - count_collection_start
+
+        for handle in workers:
+            metrics = handle.metrics
+            LOGGER.info(
+                "[Metrics] Worker %d init: chunk=[%d,%d) sequences=%d load_time=%s count_time=%s",
+                metrics.worker_id,
+                metrics.chunk.start,
+                metrics.chunk.end,
+                metrics.sequence_count,
+                _format_seconds(metrics.load_time),
+                _format_seconds(metrics.initial_count_time),
+            )
+
+        LOGGER.info(
+            "[Metrics] Initial counting completed in %s (unique_pairs=%d)",
+            _format_seconds(initial_count_elapsed),
+            len(pair_counts),
+        )
+
         # Negating counts makes the min-heap behave like a max-heap: when you pop from the heap you get the largest original count first
         pair_heap: List[Tuple[int, Tuple[bytes, bytes]]] = [(-count, pair) for pair, count in pair_counts.items()]
         heapq.heapify(pair_heap)
@@ -685,27 +828,51 @@ def _train_bpe_parallel(
 
             merges.append((best_l, best_r))
 
-            for conn, _ in workers:
-                conn.send(("apply_merge", (best_l, best_r)))
+            for handle in workers:
+                handle.conn.send(("apply_merge", (best_l, best_r)))
 
             total_merges = 0
-            pending_merge = {conn for conn, _ in workers}
+            pending_merge = {handle.conn for handle in workers}
             delta_accumulator: Counter[Tuple[bytes, bytes]] = Counter()
+            iteration_start = perf_counter()
+            iteration_worker_stats: List[Dict[str, object]] = []
 
             while pending_merge:
                 ready = wait(list(pending_merge))
                 for conn in ready:
+                    handle = conn_to_handle[conn]
                     kind, payload = conn.recv()
                     pending_merge.remove(conn)
                     if kind == "merged":
-                        merges_applied, delta = payload
+                        if isinstance(payload, dict):
+                            merges_applied, delta = payload.get("result", (0, {}))
+                            elapsed = payload.get("elapsed")
+                            delta_entries = int(payload.get("delta_entries", 0))
+                            delta_updates = int(payload.get("delta_updates", 0))
+                        else:
+                            merges_applied, delta = payload
+                            elapsed = None
+                            delta_entries = len(delta) if delta else 0
+                            delta_updates = sum(abs(change) for change in delta.values()) if delta else 0
                         total_merges += merges_applied
                         if delta:
                             delta_accumulator.update(delta)
+                        handle.metrics.record_merge(elapsed, delta_entries, delta_updates)
+                        iteration_worker_stats.append(
+                            {
+                                "worker_id": handle.worker_id,
+                                "elapsed": elapsed,
+                                "merges_applied": merges_applied,
+                                "delta_entries": delta_entries,
+                                "delta_updates": delta_updates,
+                            }
+                        )
                     elif kind == "error":
                         raise RuntimeError(f"Worker error during merge: {payload}")
                     else:
                         raise RuntimeError(f"Unexpected worker response: {kind}")
+
+            iteration_elapsed = perf_counter() - iteration_start
 
             if total_merges == 0:
                 LOGGER.info("Stopping early at step %d because merge pair was absent", step)
@@ -720,6 +887,27 @@ def _train_bpe_parallel(
                     heapq.heappush(pair_heap, (-new_count, pair))
                 else:
                     pair_counts.pop(pair, None)
+
+            if iteration_worker_stats:
+                elapsed_values = [entry["elapsed"] for entry in iteration_worker_stats if entry["elapsed"] is not None]
+                max_elapsed = max(elapsed_values) if elapsed_values else None
+                avg_elapsed = (
+                    sum(elapsed_values) / len(elapsed_values) if elapsed_values else None
+                )
+                total_delta_entries = sum(entry["delta_entries"] for entry in iteration_worker_stats)
+                total_delta_updates = sum(entry["delta_updates"] for entry in iteration_worker_stats)
+                LOGGER.info(
+                    "[Metrics] Merge step %d: iteration_time=%s worker_max=%s worker_avg=%s merges=%d delta_entries=%d delta_updates=%d",
+                    step,
+                    _format_seconds(iteration_elapsed),
+                    _format_seconds(max_elapsed),
+                    _format_seconds(avg_elapsed),
+                    total_merges,
+                    total_delta_entries,
+                    total_delta_updates,
+                )
+                if LOGGER.isEnabledFor(logging.DEBUG):
+                    LOGGER.debug("Worker breakdown for step %d: %s", step, iteration_worker_stats)
 
 
             if LOGGER.isEnabledFor(logging.DEBUG):
@@ -745,6 +933,18 @@ def _train_bpe_parallel(
                 LOGGER.info("Profiler disabled after %d merge iterations", step + 1)
                 profile_cutoff = None
                 profile = None
+
+        for handle in workers:
+            metrics = handle.metrics
+            LOGGER.info(
+                "[Metrics] Worker %d summary: merges=%d avg_merge=%s max_merge=%s delta_entries=%d delta_updates=%d",
+                metrics.worker_id,
+                metrics.merges_processed,
+                _format_seconds(metrics.avg_merge_time),
+                _format_seconds(metrics.max_merge_time),
+                metrics.delta_entries_total,
+                metrics.delta_updates_total,
+            )
 
         vocab = _build_vocab_from_merges(merges, special_tokens, vocab_size)
         LOGGER.info(
@@ -827,7 +1027,7 @@ def _load_input_path_from_config(config_file: Path) -> str:
 def main() -> None:
     project_root = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description="Train byte-level BPE with optional profiling support.")
-    parser.add_argument("--profile", choices=["none", "cprofile"], default="cprofile", help="Enable runtime profiling (default: cprofile).")
+    parser.add_argument("--profile", choices=["none", "cprofile"], default="none", help="Enable runtime profiling (default: cprofile).")
     parser.add_argument("--profile-output", type=str, help="File to store profiling summary (defaults to first_try_cprofile.log).")
     parser.add_argument("--profile-entries", type=int, default=30, help="Number of entries to include in the profiling report.")
     parser.add_argument("--profile-first-steps", type=int, default=500, help="Number of merge iterations to profile (use 0 for full run).")
