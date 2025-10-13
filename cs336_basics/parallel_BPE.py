@@ -11,6 +11,7 @@ import logging
 import os
 from collections import Counter
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import islice
 from multiprocessing import Pipe, Process
 from multiprocessing.connection import Connection, wait
@@ -22,6 +23,27 @@ import regex as re
 LOGGER = logging.getLogger("parallel_BPE")
 
 DEFAULT_PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+
+
+@lru_cache(maxsize=None)
+def _gpt2_bytes_to_unicode() -> Dict[int, str]:
+    """
+    Return GPT-2 byte to Unicode encoder mapping.
+    """
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
+    cs = bs[:]
+    n = 0
+    for b in range(2**8):
+        if b not in bs:
+            bs.append(b)
+            cs.append(2**8 + n)
+            n += 1
+    return dict(zip(bs, (chr(n) for n in cs)))
+
+
+def _format_token(token_bytes: bytes) -> str:
+    encoder = _gpt2_bytes_to_unicode()
+    return "".join(encoder[b] for b in token_bytes)
 
 
 @dataclass(frozen=True)
@@ -90,9 +112,11 @@ def _filtered_segments_from_bytes(
             continue
 
         text = part.decode("utf-8", errors=decode_errors)
-        kept = "".join(m.group(0) for m in re.finditer(pat, text))
-        kept_b = kept.encode("utf-8")
-        segments.append(kept_b if kept_b else b"")
+        matches = [m.group(0).encode("utf-8") for m in re.finditer(pat, text)]
+        if matches:
+            segments.extend(matches)
+        else:
+            segments.append(b"")
 
     return segments
 
@@ -105,6 +129,20 @@ def _segments_to_sequences(segments: Iterable[bytes]) -> List[List[bytes]]:
             continue
         sequences.append([bytes([b]) for b in seg])
     return sequences
+
+
+class _PairHeapItem:
+    __slots__ = ("neg_freq", "pair")
+
+    def __init__(self, neg_freq: int, pair: Tuple[bytes, bytes]) -> None:
+        self.neg_freq = neg_freq
+        self.pair = pair
+
+    def __lt__(self, other: "_PairHeapItem") -> bool:
+        if self.neg_freq != other.neg_freq:
+            return self.neg_freq < other.neg_freq
+        # Favor lexicographically greater pairs when frequencies match.
+        return self.pair > other.pair
 
 
 def _compute_chunk_specs(
@@ -385,7 +423,7 @@ def _train_bpe_single_process(
         return vocab, []
 
     merges: List[Tuple[bytes, bytes]] = []
-    pair_heap: List[Tuple[int, Tuple[bytes, bytes]]] = [(-count, pair) for pair, count in pair_counts.items()]
+    pair_heap: List[_PairHeapItem] = [_PairHeapItem(-count, pair) for pair, count in pair_counts.items()]
     heapq.heapify(pair_heap)
 
     for step in range(max_new_tokens):
@@ -393,12 +431,13 @@ def _train_bpe_single_process(
             break
 
         while pair_heap:
-            neg_freq, pair = heapq.heappop(pair_heap)
+            entry = heapq.heappop(pair_heap)
+            neg_freq, pair = entry.neg_freq, entry.pair
             current = pair_counts.get(pair)
             if current is None:
                 continue
             if current != -neg_freq:
-                heapq.heappush(pair_heap, (-current, pair))
+                heapq.heappush(pair_heap, _PairHeapItem(-current, pair))
                 continue
             best_l, best_r = pair
             best_freq = current
@@ -416,7 +455,7 @@ def _train_bpe_single_process(
             new_count = pair_counts.get(pair, 0) + change
             if new_count > 0:
                 pair_counts[pair] = new_count
-                heapq.heappush(pair_heap, (-new_count, pair))
+                heapq.heappush(pair_heap, _PairHeapItem(-new_count, pair))
             else:
                 pair_counts.pop(pair, None)
 
@@ -474,7 +513,7 @@ def _train_bpe_parallel(
             else:
                 raise RuntimeError(f"Worker failed to provide pair counts: {kind}")
 
-        pair_heap: List[Tuple[int, Tuple[bytes, bytes]]] = [(-count, pair) for pair, count in pair_counts.items()]
+        pair_heap: List[_PairHeapItem] = [_PairHeapItem(-count, pair) for pair, count in pair_counts.items()]
         heapq.heapify(pair_heap)
 
         merges: List[Tuple[bytes, bytes]] = []
@@ -485,12 +524,13 @@ def _train_bpe_parallel(
                 break
 
             while pair_heap:
-                neg_freq, pair = heapq.heappop(pair_heap)
+                entry = heapq.heappop(pair_heap)
+                neg_freq, pair = entry.neg_freq, entry.pair
                 current = pair_counts.get(pair)
                 if current is None:
                     continue
                 if current != -neg_freq:
-                    heapq.heappush(pair_heap, (-current, pair))
+                    heapq.heappush(pair_heap, _PairHeapItem(-current, pair))
                     continue
                 best_l, best_r = pair
                 best_freq = current
@@ -533,7 +573,7 @@ def _train_bpe_parallel(
                 new_count = pair_counts.get(pair, 0) + change
                 if new_count > 0:
                     pair_counts[pair] = new_count
-                    heapq.heappush(pair_heap, (-new_count, pair))
+                    heapq.heappush(pair_heap, _PairHeapItem(-new_count, pair))
                 else:
                     pair_counts.pop(pair, None)
 
@@ -610,7 +650,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Train byte-level BPE (lean parallel version).")
     parser.add_argument("--config", type=str, default="parallel_BPE_config.json", help="Path to JSON config containing `input_path`.")
     parser.add_argument("--workers", type=int, help="Number of worker processes to use (default: os.cpu_count()).")
-    parser.add_argument("--vocab-size", type=int, default=10000, help="Target vocabulary size.")
+    parser.add_argument("--vocab-size", type=int, default=1000, help="Target vocabulary size.")
     args = parser.parse_args()
 
     project_root = Path(__file__).resolve().parent
@@ -633,15 +673,17 @@ def main() -> None:
         num_workers=args.workers,
     )
 
-    output_file = project_root / "parallel_BPE_results.json"
-    payload = {
-        "vocab_size": len(vocab),
-        "merge_count": len(merges),
-        "vocab": {str(idx): list(token) for idx, token in vocab.items()},
-        "merges": [[list(left), list(right)] for left, right in merges],
-    }
-    output_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    LOGGER.info("Saved results to %s", output_file)
+    merges_path = project_root / "parallel_BPE_merges.txt"
+    with merges_path.open("w", encoding="utf-8", newline="\n") as merges_file:
+        for left, right in merges:
+            merges_file.write(f"{_format_token(left)} {_format_token(right)}\n")
+    LOGGER.info("Saved merges to %s", merges_path)
+
+    vocab_items = {_format_token(token_bytes): token_id for token_id, token_bytes in sorted(vocab.items())}
+    vocab_path = project_root / "parallel_BPE_vocab.json"
+    vocab_serialized = json.dumps(vocab_items, ensure_ascii=False, indent=4)
+    vocab_path.write_text(vocab_serialized + "\n", encoding="utf-8")
+    LOGGER.info("Saved vocab to %s", vocab_path)
 
 
 if __name__ == "__main__":
